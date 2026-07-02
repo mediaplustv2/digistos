@@ -1,0 +1,226 @@
+// ─────────────────────────────────────────────────────────────
+//  PRISMA SCHEMA — the data model for the whole store.
+//  Run `npx prisma migrate dev` after editing.
+// ─────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Users (customers + admins) ──────────────────────────────
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String?
+  role         Role     @default(CUSTOMER)
+  createdAt    DateTime @default(now())
+  orders       Order[]
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+// ── Catalog ─────────────────────────────────────────────────
+model Category {
+  id       String    @id @default(cuid())
+  name     String
+  slug     String    @unique
+  products Product[]
+}
+
+// A Product is the customer-facing listing in YOUR store.
+// It is linked to a supplier product via (providerId + providerProductId).
+model Product {
+  id                String          @id @default(cuid())
+  slug              String          @unique
+  title             String
+  description       String          @db.Text
+  imageUrl          String?
+  galleryJson       Json?           // array of preview image URLs
+  active            Boolean         @default(true)
+
+  categoryId        String?
+  category          Category?       @relation(fields: [categoryId], references: [id])
+
+  // Link back to the supplier this product was imported from
+  providerId        String          // e.g. "exampleKeyProvider"
+  providerProductId String          // supplier's own product id
+
+  // Pricing: we store the supplier (cost) price and the customer (sell) price.
+  // sellPrice is computed by the pricing engine from cost + your markup rules.
+  costPrice         Int             // supplier cost, in minor units (cents)
+  sellPrice         Int             // what the customer pays, in cents
+  currency          String          @default("usd")
+
+  // Markup overrides for THIS product (optional). If null, global rules apply.
+  markupType        MarkupType?
+  markupValue       Int?            // percent (e.g. 25) or fixed cents
+
+  variants          Variant[]
+  lastSyncedAt      DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@unique([providerId, providerProductId])
+  @@index([active])
+}
+
+enum MarkupType {
+  PERCENT
+  FIXED
+}
+
+// A Variant is an edition/SKU (e.g. "Standard", "Deluxe", "1-year license").
+model Variant {
+  id                String      @id @default(cuid())
+  productId         String
+  product           Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name              String
+  providerVariantId String
+  costPrice         Int
+  sellPrice         Int
+  available         Boolean     @default(true)
+  stock             Int?        // null = unlimited / on-demand
+  orderItems        OrderItem[]
+
+  @@unique([productId, providerVariantId])
+}
+
+// ── Orders ──────────────────────────────────────────────────
+model Order {
+  id              String        @id @default(cuid())
+  number          String        @unique          // human-friendly, e.g. "ORD-1A2B3C"
+  userId          String?
+  user            User?         @relation(fields: [userId], references: [id])
+  email           String                          // delivery email (guest checkout ok)
+  status          OrderStatus   @default(PENDING)
+  currency        String        @default("usd")
+  subtotal        Int                             // cents
+  total           Int                             // cents
+
+  // Payment
+  paymentProvider String?                         // "stripe"
+  paymentRef      String?                         // Stripe PaymentIntent / Session id
+  paidAt          DateTime?
+
+  items           OrderItem[]
+  fulfillments    Fulfillment[]
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status])
+}
+
+enum OrderStatus {
+  PENDING       // created, awaiting payment
+  PAID          // payment confirmed, fulfillment starting
+  FULFILLED     // all items delivered
+  PARTIAL       // some items delivered, some failed
+  FAILED        // fulfillment failed (needs admin attention)
+  REFUNDED
+  CANCELLED
+}
+
+model OrderItem {
+  id          String      @id @default(cuid())
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variantId   String
+  variant     Variant     @relation(fields: [variantId], references: [id])
+  titleSnapshot String                              // title at purchase time
+  quantity    Int         @default(1)
+  unitPrice   Int                                   // cents, captured at purchase
+  fulfillment Fulfillment?
+}
+
+// ── Fulfillment: the bridge between YOUR order and the SUPPLIER ──
+// One Fulfillment per OrderItem. It records the supplier request,
+// the issued digital item, and delivery state. Secrets are encrypted.
+model Fulfillment {
+  id                String            @id @default(cuid())
+  orderId           String
+  order             Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItemId       String            @unique
+  orderItem         OrderItem         @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+
+  providerId        String            // which adapter handled it
+  providerOrderRef  String?           // supplier's order/transaction id
+  status            FulfillmentStatus @default(PENDING)
+
+  // The delivered digital item. Type tells the UI how to present it.
+  itemType          DeliveryType?
+  // Encrypted payload (license key / token / download metadata).
+  // Decrypt server-side only — NEVER send the raw encrypted blob to the client.
+  encryptedPayload  String?           @db.Text
+  // For download-type items: where the actual file lives on the supplier side.
+  // We never expose this directly; we mint short-lived signed links instead.
+  sourceUrl         String?           @db.Text
+
+  revealed          Boolean           @default(false) // one-time reveal for keys
+  attempts          Int               @default(0)
+  lastError         String?           @db.Text
+  fulfilledAt       DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+}
+
+enum FulfillmentStatus {
+  PENDING
+  PROCESSING
+  DELIVERED
+  FAILED
+}
+
+enum DeliveryType {
+  LICENSE_KEY     // a code the user copies once
+  DOWNLOAD        // a file we proxy via signed, time-limited links
+  ACCESS_TOKEN    // credentials / activation token
+  ACCESS_URL      // a redeem/access link
+}
+
+// ── Signed download tokens (single-use, time-limited) ───────
+model DownloadToken {
+  id            String      @id @default(cuid())
+  token         String      @unique     // random, sent in the URL
+  fulfillmentId String
+  expiresAt     DateTime
+  maxUses       Int         @default(5)
+  uses          Int         @default(0)
+  createdAt     DateTime    @default(now())
+
+  @@index([fulfillmentId])
+}
+
+// ── Pricing rules (global markup applied during sync) ───────
+model PricingRule {
+  id         String     @id @default(cuid())
+  // Optional scope: apply only to a provider or category. Null = global default.
+  providerId String?
+  categoryId String?
+  markupType MarkupType @default(PERCENT)
+  markupValue Int       @default(20)      // 20% by default
+  // Round sell prices to end in .99 etc. 0 = off.
+  roundTo    Int        @default(0)
+  priority   Int        @default(0)        // higher wins
+  createdAt  DateTime   @default(now())
+}
+
+// ── Operational log (sync runs, fulfillment events, alerts) ──
+model EventLog {
+  id        String   @id @default(cuid())
+  level     String   @default("info")     // info | warn | error
+  scope     String                         // "sync" | "fulfillment" | "webhook"
+  message   String   @db.Text
+  metaJson  Json?
+  createdAt DateTime @default(now())
+
+  @@index([scope, level])
+}
